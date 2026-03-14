@@ -287,6 +287,7 @@ async fn agents_md_paths(config: &TestConfig) -> std::io::Result<Vec<PathUri>> {
         LOCAL_FS.as_ref(),
     )
     .await
+    .map(|(_, paths)| paths)
 }
 
 fn resolved_local_environments<const N: usize>(
@@ -702,7 +703,7 @@ async fn marker_search_does_not_wait_for_a_higher_ancestor() {
     };
     let cwd = PathUri::from_abs_path(&config.cwd);
 
-    let paths = tokio::time::timeout(
+    let (_, paths) = tokio::time::timeout(
         std::time::Duration::from_secs(1),
         super::agents_md_paths(&config.config, &cwd, &fs),
     )
@@ -771,7 +772,7 @@ async fn project_root_marker_search_pipelines_bounded_window_and_continues() {
     );
 
     metadata_calls.release.notify_one();
-    let paths = tokio::time::timeout(std::time::Duration::from_secs(5), search)
+    let (_, paths) = tokio::time::timeout(std::time::Duration::from_secs(5), search)
         .await
         .expect("marker search should complete")
         .expect("marker search task")
@@ -809,7 +810,7 @@ async fn empty_project_root_markers_only_probe_cwd_candidates() {
     };
     let cwd = PathUri::from_abs_path(&config.cwd);
 
-    let paths = super::agents_md_paths(&config.config, &cwd, &fs)
+    let (_, paths) = super::agents_md_paths(&config.config, &cwd, &fs)
         .await
         .expect("AGENTS.md discovery");
 
@@ -1370,6 +1371,99 @@ async fn agents_md_preferred_over_fallbacks() {
         discovery[0].basename().as_deref(),
         Some(DEFAULT_AGENTS_MD_FILENAME)
     );
+}
+
+#[tokio::test]
+async fn at_include_expands_relative_file_inline() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("included.md"), "included instructions").expect("write included doc");
+    fs::write(
+        tmp.path().join("AGENTS.md"),
+        "Main instructions. See @included.md for details.",
+    )
+    .expect("write agents doc");
+
+    let res = get_user_instructions(&make_config(&tmp, 4096, None).await)
+        .await
+        .expect("AGENTS.md instructions expected");
+
+    assert_eq!(
+        res,
+        "Main instructions. See included instructions for details."
+    );
+}
+
+#[tokio::test]
+async fn at_include_expands_nested_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("leaf.md"), "leaf instructions").expect("write leaf doc");
+    fs::write(tmp.path().join("mid.md"), "mid -> @leaf.md").expect("write mid doc");
+    fs::write(tmp.path().join("AGENTS.md"), "root -> @mid.md").expect("write agents doc");
+
+    let res = get_user_instructions(&make_config(&tmp, 4096, None).await)
+        .await
+        .expect("AGENTS.md instructions expected");
+
+    assert_eq!(res, "root -> mid -> leaf instructions");
+}
+
+#[tokio::test]
+async fn at_include_skips_code_spans_and_code_blocks() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("included.md"), "included instructions").expect("write included doc");
+    fs::write(
+        tmp.path().join("AGENTS.md"),
+        "Use @included.md, not `@included.md`.\n\n```\n@included.md\n```",
+    )
+    .expect("write agents doc");
+
+    let res = get_user_instructions(&make_config(&tmp, 4096, None).await)
+        .await
+        .expect("AGENTS.md instructions expected");
+
+    assert_eq!(
+        res,
+        "Use included instructions, not `@included.md`.\n\n```\n@included.md\n```"
+    );
+}
+
+#[tokio::test]
+async fn at_include_skips_files_outside_project_root() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(tmp.path().join(".git")).expect("create git marker");
+    let child = tmp.path().join("child");
+    fs::create_dir(&child).expect("create child dir");
+    let outside = tempfile::NamedTempFile::new_in(tmp.path().parent().expect("temp parent"))
+        .expect("outside temp file");
+    fs::write(outside.path(), "outside instructions").expect("write outside doc");
+    let outside_name = outside
+        .path()
+        .file_name()
+        .expect("outside file name")
+        .to_string_lossy();
+    let agents_doc = format!("Keep @../{outside_name} literal.");
+    fs::write(child.join("AGENTS.md"), &agents_doc).expect("write agents doc");
+
+    let mut cfg = make_config(&tmp, 4096, None).await;
+    cfg.cwd = child.abs();
+    let res = get_user_instructions(&cfg)
+        .await
+        .expect("AGENTS.md instructions expected");
+
+    assert_eq!(res, agents_doc);
+}
+
+#[tokio::test]
+async fn at_include_skips_circular_references() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    fs::write(tmp.path().join("AGENTS.md"), "root -> @loop.md").expect("write agents doc");
+    fs::write(tmp.path().join("loop.md"), "loop -> @AGENTS.md").expect("write loop doc");
+
+    let res = get_user_instructions(&make_config(&tmp, 4096, None).await)
+        .await
+        .expect("AGENTS.md instructions expected");
+
+    assert_eq!(res, "root -> loop -> @AGENTS.md");
 }
 
 #[tokio::test]
